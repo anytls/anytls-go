@@ -19,9 +19,11 @@ type Stream struct {
 	pipeW         *pipe.PipeWriter
 	writeDeadline pipe.PipeDeadline
 
-	dieOnce sync.Once
-	dieHook func()
-	dieErr  error
+	dieOnce   sync.Once
+	dieMu     sync.Mutex
+	dieHook   func()
+	dieClosed bool
+	dieErr    error
 
 	reportOnce sync.Once
 }
@@ -36,11 +38,41 @@ func newStream(id uint32, sess *Session) *Stream {
 	return s
 }
 
+func (s *Stream) getDieErr() error {
+	s.dieMu.Lock()
+	err := s.dieErr
+	s.dieMu.Unlock()
+	return err
+}
+
+func (s *Stream) setDieHook(fn func()) {
+	s.dieMu.Lock()
+	alreadyClosed := s.dieClosed
+	if !alreadyClosed {
+		s.dieHook = fn
+	}
+	s.dieMu.Unlock()
+	if alreadyClosed && fn != nil {
+		fn()
+	}
+}
+
+func (s *Stream) takeDieHook() func() {
+	s.dieMu.Lock()
+	s.dieClosed = true
+	hook := s.dieHook
+	s.dieHook = nil
+	s.dieMu.Unlock()
+	return hook
+}
+
 // Read implements net.Conn
 func (s *Stream) Read(b []byte) (n int, err error) {
 	n, err = s.pipeR.Read(b)
-	if n == 0 && s.dieErr != nil {
-		err = s.dieErr
+	if n == 0 {
+		if dieErr := s.getDieErr(); dieErr != nil {
+			err = dieErr
+		}
 	}
 	return
 }
@@ -52,8 +84,8 @@ func (s *Stream) Write(b []byte) (n int, err error) {
 		return 0, os.ErrDeadlineExceeded
 	default:
 	}
-	if s.dieErr != nil {
-		return 0, s.dieErr
+	if dieErr := s.getDieErr(); dieErr != nil {
+		return 0, dieErr
 	}
 	n, err = s.sess.writeDataFrame(s.id, b)
 	return
@@ -68,14 +100,15 @@ func (s *Stream) Close() error {
 func (s *Stream) closeLocally() {
 	var once bool
 	s.dieOnce.Do(func() {
+		s.dieMu.Lock()
 		s.dieErr = net.ErrClosed
+		s.dieMu.Unlock()
 		s.pipeR.Close()
 		once = true
 	})
 	if once {
-		if s.dieHook != nil {
-			s.dieHook()
-			s.dieHook = nil
+		if hook := s.takeDieHook(); hook != nil {
+			hook()
 		}
 	}
 }
@@ -83,19 +116,20 @@ func (s *Stream) closeLocally() {
 func (s *Stream) closeWithError(err error) error {
 	var once bool
 	s.dieOnce.Do(func() {
+		s.dieMu.Lock()
 		s.dieErr = err
+		s.dieMu.Unlock()
 		s.pipeR.Close()
 		once = true
 	})
 	if once {
-		err := s.sess.streamClosed(s.id)
-		if s.dieHook != nil {
-			s.dieHook()
-			s.dieHook = nil
+		closeErr := s.sess.streamClosed(s.id)
+		if hook := s.takeDieHook(); hook != nil {
+			hook()
 		}
-		return err
+		return closeErr
 	} else {
-		return s.dieErr
+		return s.getDieErr()
 	}
 }
 
@@ -139,9 +173,13 @@ func (s *Stream) HandshakeFailure(err error) error {
 	s.reportOnce.Do(func() {
 		once = true
 	})
-	if once && err != nil && s.sess.peerVersion >= 2 {
+	if once && err != nil && s.sess.peerVersion.Load() >= 2 {
 		f := newFrame(cmdSYNACK, s.id)
-		f.data = []byte(err.Error())
+		msg := []byte(err.Error())
+		if len(msg) > maxFrameDataSize {
+			msg = msg[:maxFrameDataSize]
+		}
+		f.data = msg
 		if _, err := s.sess.writeControlFrame(f); err != nil {
 			return err
 		}
@@ -155,7 +193,7 @@ func (s *Stream) HandshakeSuccess() error {
 	s.reportOnce.Do(func() {
 		once = true
 	})
-	if once && s.sess.peerVersion >= 2 {
+	if once && s.sess.peerVersion.Load() >= 2 {
 		if _, err := s.sess.writeControlFrame(newFrame(cmdSYNACK, s.id)); err != nil {
 			return err
 		}

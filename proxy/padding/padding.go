@@ -12,7 +12,15 @@ import (
 	"github.com/sagernet/sing/common/atomic"
 )
 
-const CheckMark = -1
+const (
+	CheckMark = -1
+	// MaxStop caps how many initial packets apply padding rules.
+	MaxStop = 64
+	// MaxPaddingRecordSize caps each generated padding record to the TLS plaintext record limit (16 KiB).
+	MaxPaddingRecordSize = 16384
+	// MaxPaddingSegments caps how many segments a single packet rule may emit.
+	MaxPaddingSegments = 32
+)
 
 var defaultPaddingScheme = []byte(`stop=8
 0=30-30
@@ -54,7 +62,7 @@ func NewPaddingFactory(rawScheme []byte) *PaddingFactory {
 	if len(scheme) == 0 {
 		return nil
 	}
-	if stop, err := strconv.Atoi(scheme["stop"]); err == nil {
+	if stop, err := strconv.Atoi(scheme["stop"]); err == nil && stop >= 0 && stop <= MaxStop {
 		p.Stop = uint32(stop)
 	} else {
 		return nil
@@ -66,6 +74,9 @@ func NewPaddingFactory(rawScheme []byte) *PaddingFactory {
 func (p *PaddingFactory) GenerateRecordPayloadSizes(pkt uint32) (pktSizes []int) {
 	if s, ok := p.scheme[strconv.Itoa(int(pkt))]; ok {
 		sRanges := strings.Split(s, ",")
+		if len(sRanges) > MaxPaddingSegments {
+			sRanges = sRanges[:MaxPaddingSegments]
+		}
 		for _, sRange := range sRanges {
 			sRangeMinMax := strings.Split(sRange, "-")
 			if len(sRangeMinMax) == 2 {
@@ -78,13 +89,19 @@ func (p *PaddingFactory) GenerateRecordPayloadSizes(pkt uint32) (pktSizes []int)
 					continue
 				}
 				_min, _max = min(_min, _max), max(_min, _max)
-				if _min <= 0 || _max <= 0 {
+				if _min <= 0 || _max <= 0 || _min > MaxPaddingRecordSize {
 					continue
+				}
+				if _max > MaxPaddingRecordSize {
+					_max = MaxPaddingRecordSize
 				}
 				if _min == _max {
 					pktSizes = append(pktSizes, int(_min))
 				} else {
-					i, _ := rand.Int(rand.Reader, big.NewInt(_max-_min))
+					i, err := rand.Int(rand.Reader, big.NewInt(_max-_min))
+					if err != nil {
+						continue
+					}
 					pktSizes = append(pktSizes, int(i.Int64()+_min))
 				}
 			} else if sRange == "c" {
