@@ -20,6 +20,11 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+const (
+	maxFrameDataSize     = 65535
+	maxConcurrentStreams = 1024
+)
+
 var clientDebugPaddingScheme = os.Getenv("CLIENT_DEBUG_PADDING_SCHEME") == "1"
 
 type Session struct {
@@ -42,7 +47,7 @@ type Session struct {
 	idleSince time.Time
 	padding   *atomic.TypedValue[*padding.PaddingFactory]
 
-	peerVersion byte
+	peerVersion atomic.Uint32
 
 	// client
 	isClient    bool
@@ -91,7 +96,9 @@ func (s *Session) Run() {
 	}
 	f := newFrame(cmdSettings, 0)
 	f.data = settings.ToBytes()
+	s.connLock.Lock()
 	s.buffering = true
+	s.connLock.Unlock()
 	s.writeControlFrame(f)
 
 	go s.recvLoop()
@@ -143,7 +150,7 @@ func (s *Session) OpenStream() (*Stream, error) {
 
 	//logrus.Debugln("stream open", sid, s.streams)
 
-	if sid >= 2 && s.peerVersion >= 2 {
+	if sid >= 2 && s.peerVersion.Load() >= 2 {
 		s.synDoneLock.Lock()
 		if s.synDone != nil {
 			s.synDone()
@@ -158,7 +165,9 @@ func (s *Session) OpenStream() (*Stream, error) {
 		return nil, err
 	}
 
+	s.connLock.Lock()
 	s.buffering = false // proxy Write it's SocksAddr to flush the buffer
+	s.connLock.Unlock()
 
 	s.streamLock.Lock()
 	defer s.streamLock.Unlock()
@@ -215,6 +224,13 @@ func (s *Session) recvLoop() error {
 				}
 				s.streamLock.Lock()
 				if _, ok := s.streams[sid]; !ok {
+					if len(s.streams) >= maxConcurrentStreams {
+						s.streamLock.Unlock()
+						f := newFrame(cmdAlert, 0)
+						f.data = []byte("too many concurrent streams")
+						s.writeControlFrame(f)
+						return nil
+					}
 					stream := newStream(sid, s)
 					s.streams[sid] = stream
 					go func() {
@@ -289,7 +305,7 @@ func (s *Session) recvLoop() error {
 						}
 						// check client's version
 						if v, err := strconv.Atoi(m["v"]); err == nil && v >= 2 {
-							s.peerVersion = byte(v)
+							s.peerVersion.Store(uint32(v))
 							// send cmdServerSettings
 							f := newFrame(cmdServerSettings, 0)
 							f.data = util.StringMap{
@@ -325,7 +341,8 @@ func (s *Session) recvLoop() error {
 						return err
 					}
 					if s.isClient && !clientDebugPaddingScheme {
-						if padding.UpdatePaddingScheme(rawScheme) {
+						if p := padding.NewPaddingFactory(rawScheme); p != nil {
+							s.padding.Store(p)
 							logrus.Infof("[Update padding succeed] %x\n", md5.Sum(rawScheme))
 						} else {
 							logrus.Warnf("[Update padding failed] %x\n", md5.Sum(rawScheme))
@@ -349,8 +366,8 @@ func (s *Session) recvLoop() error {
 					if s.isClient {
 						// check server's version
 						m := util.StringMapFromBytes(buffer)
-						if v, err := strconv.Atoi(m["v"]); err == nil {
-							s.peerVersion = byte(v)
+						if v, err := strconv.Atoi(m["v"]); err == nil && v >= 0 {
+							s.peerVersion.Store(uint32(v))
 						}
 					}
 					buf.Put(buffer)
@@ -376,24 +393,35 @@ func (s *Session) streamClosed(sid uint32) error {
 }
 
 func (s *Session) writeDataFrame(sid uint32, data []byte) (int, error) {
-	dataLen := len(data)
-
-	buffer := buf.NewSize(dataLen + headerOverHeadSize)
-	buffer.WriteByte(cmdPSH)
-	binary.BigEndian.PutUint32(buffer.Extend(4), sid)
-	binary.BigEndian.PutUint16(buffer.Extend(2), uint16(dataLen))
-	buffer.Write(data)
-	_, err := s.writeConn(buffer.Bytes())
-	buffer.Release()
-	if err != nil {
-		return 0, err
+	if len(data) == 0 {
+		return 0, nil
 	}
+	totalWritten := 0
+	for len(data) > 0 {
+		chunkLen := min(len(data), maxFrameDataSize)
+		chunk := data[:chunkLen]
 
-	return dataLen, nil
+		buffer := buf.NewSize(chunkLen + headerOverHeadSize)
+		buffer.WriteByte(cmdPSH)
+		binary.BigEndian.PutUint32(buffer.Extend(4), sid)
+		binary.BigEndian.PutUint16(buffer.Extend(2), uint16(chunkLen))
+		buffer.Write(chunk)
+		_, err := s.writeConn(buffer.Bytes(), 0)
+		buffer.Release()
+		if err != nil {
+			return totalWritten, err
+		}
+		totalWritten += chunkLen
+		data = data[chunkLen:]
+	}
+	return totalWritten, nil
 }
 
 func (s *Session) writeControlFrame(frame frame) (int, error) {
 	dataLen := len(frame.data)
+	if dataLen > maxFrameDataSize {
+		return 0, fmt.Errorf("control frame payload too large: %d", dataLen)
+	}
 
 	buffer := buf.NewSize(dataLen + headerOverHeadSize)
 	buffer.WriteByte(frame.cmd)
@@ -401,21 +429,17 @@ func (s *Session) writeControlFrame(frame frame) (int, error) {
 	binary.BigEndian.PutUint16(buffer.Extend(2), uint16(dataLen))
 	buffer.Write(frame.data)
 
-	s.conn.SetWriteDeadline(time.Now().Add(time.Second * 5))
-
-	_, err := s.writeConn(buffer.Bytes())
+	_, err := s.writeConn(buffer.Bytes(), time.Second*5)
 	buffer.Release()
 	if err != nil {
 		s.Close()
 		return 0, err
 	}
 
-	s.conn.SetWriteDeadline(time.Time{})
-
 	return dataLen, nil
 }
 
-func (s *Session) writeConn(b []byte) (n int, err error) {
+func (s *Session) writeConn(b []byte, writeTimeout time.Duration) (n int, err error) {
 	s.connLock.Lock()
 	defer s.connLock.Unlock()
 
@@ -425,6 +449,13 @@ func (s *Session) writeConn(b []byte) (n int, err error) {
 	} else if len(s.buffer) > 0 {
 		b = slices.Concat(s.buffer, b)
 		s.buffer = nil
+	}
+
+	if writeTimeout > 0 {
+		_ = s.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+		defer func() {
+			_ = s.conn.SetWriteDeadline(time.Time{})
+		}()
 	}
 
 	// calulate & send padding
@@ -441,6 +472,9 @@ func (s *Session) writeConn(b []byte) (n int, err error) {
 					} else {
 						continue
 					}
+				}
+				if l > maxFrameDataSize-headerOverHeadSize {
+					l = maxFrameDataSize - headerOverHeadSize
 				}
 				// logrus.Debugln(pkt, "write", l, "len", remainPayloadLen, "remain", remainPayloadLen-l)
 				if remainPayloadLen > l { // this packet is all payload

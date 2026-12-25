@@ -3,19 +3,23 @@ package main
 import (
 	"anytls/proxy/padding"
 	"anytls/proxy/session"
-	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/binary"
+	"io"
 	"net"
 	"runtime/debug"
-	"strings"
+	"time"
 
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/common/uot"
 	"github.com/sirupsen/logrus"
 )
+
+const authReadTimeout = 15 * time.Second
 
 func handleTcpConnection(ctx context.Context, c net.Conn, s *myServer) {
 	defer func() {
@@ -27,37 +31,37 @@ func handleTcpConnection(ctx context.Context, c net.Conn, s *myServer) {
 	c = tls.Server(c, s.tlsConfig)
 	defer c.Close()
 
-	b := buf.NewPacket()
-	defer b.Release()
+	_ = c.SetReadDeadline(time.Now().Add(authReadTimeout))
 
-	n, err := b.ReadOnceFrom(c)
+	var authHeader [34]byte
+	n, err := io.ReadFull(c, authHeader[:])
 	if err != nil {
-		logrus.Debugln("ReadOnceFrom:", err)
+		if n > 0 {
+			fallbackBuf := buf.NewSize(n)
+			_, _ = fallbackBuf.Write(authHeader[:n])
+			fallback(ctx, bufio.NewCachedConn(c, fallbackBuf))
+			fallbackBuf.Release()
+		} else {
+			logrus.Debugln("auth ReadFull:", err)
+		}
 		return
 	}
-	c = bufio.NewCachedConn(c, b)
-
-	by, err := b.ReadBytes(32)
-	if err != nil || !bytes.Equal(by, passwordSha256) {
-		b.Resize(0, n)
-		fallback(ctx, c)
+	if subtle.ConstantTimeCompare(authHeader[:32], passwordSha256) != 1 {
+		fallbackBuf := buf.NewSize(len(authHeader))
+		_, _ = fallbackBuf.Write(authHeader[:])
+		fallback(ctx, bufio.NewCachedConn(c, fallbackBuf))
+		fallbackBuf.Release()
 		return
 	}
-	by, err = b.ReadBytes(2)
-	if err != nil {
-		b.Resize(0, n)
-		fallback(ctx, c)
-		return
-	}
-	paddingLen := binary.BigEndian.Uint16(by)
+	paddingLen := binary.BigEndian.Uint16(authHeader[32:34])
 	if paddingLen > 0 {
-		_, err = b.ReadBytes(int(paddingLen))
-		if err != nil {
-			b.Resize(0, n)
-			fallback(ctx, c)
+		if _, err = io.CopyN(io.Discard, c, int64(paddingLen)); err != nil {
+			logrus.Debugln("padding0 ReadFull:", err)
 			return
 		}
 	}
+
+	_ = c.SetReadDeadline(time.Time{})
 
 	session := session.NewServerSession(c, func(stream *session.Stream) {
 		defer func() {
@@ -73,7 +77,7 @@ func handleTcpConnection(ctx context.Context, c net.Conn, s *myServer) {
 			return
 		}
 
-		if strings.Contains(destination.String(), "udp-over-tcp.arpa") {
+		if destination.Fqdn == uot.MagicAddress || destination.Fqdn == uot.LegacyMagicAddress {
 			proxyOutboundUoT(ctx, stream, destination)
 		} else {
 			proxyOutboundTCP(ctx, stream, destination)

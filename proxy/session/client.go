@@ -106,7 +106,7 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 		logrus.Infoln("cumulative session:", s, "cumulative stream:", cn, "avg:", float64(cn)/float64(s))
 	}
 
-	stream.dieHook = func() {
+	stream.setDieHook(func() {
 		// If Session is not closed, put this Stream to pool
 		if !session.IsClosed() {
 			if c.disableReuse {
@@ -132,7 +132,7 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 				logrus.Infoln("discard session stream:", session.seq, stream.id)
 			}
 		}
-	}
+	})
 
 	return stream, nil
 }
@@ -154,7 +154,11 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 		return nil, err
 	}
 
-	session := NewClientSession(underlying, &padding.DefaultPaddingFactory)
+	pad := c.padding
+	if pad == nil {
+		pad = &padding.DefaultPaddingFactory
+	}
+	session := NewClientSession(underlying, pad)
 	session.seq = c.sessionCounter.Add(1)
 	session.dieHook = func() {
 		if clientDebugSessionPool {

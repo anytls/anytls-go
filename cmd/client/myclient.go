@@ -9,6 +9,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/sagernet/sing/common/atomic"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -16,13 +17,15 @@ import (
 type myClient struct {
 	dialOut       util.DialOutFunc
 	sessionClient *session.Client
+	padding       atomic.TypedValue[*padding.PaddingFactory]
 }
 
 func NewMyClient(ctx context.Context, dialOut util.DialOutFunc, minIdleSession int, disableReuse bool) *myClient {
 	s := &myClient{
 		dialOut: dialOut,
 	}
-	s.sessionClient = session.NewClient(ctx, s.createOutboundConnection, &padding.DefaultPaddingFactory, time.Second*30, time.Second*30, minIdleSession, disableReuse)
+	s.padding.Store(padding.DefaultPaddingFactory.Load())
+	s.sessionClient = session.NewClient(ctx, s.createOutboundConnection, &s.padding, time.Second*30, time.Second*30, minIdleSession, disableReuse)
 	return s
 }
 
@@ -50,8 +53,8 @@ func (c *myClient) createOutboundConnection(ctx context.Context) (net.Conn, erro
 
 	b.Write(passwordSha256)
 	var paddingLen int
-	if pad := padding.DefaultPaddingFactory.Load().GenerateRecordPayloadSizes(0); len(pad) > 0 {
-		paddingLen = pad[0]
+	if pad := c.padding.Load().GenerateRecordPayloadSizes(0); len(pad) > 0 && pad[0] > 0 {
+		paddingLen = min(pad[0], b.FreeLen()-2)
 	}
 	binary.BigEndian.PutUint16(b.Extend(2), uint16(paddingLen))
 	if paddingLen > 0 {
